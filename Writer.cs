@@ -19,6 +19,9 @@ public partial class ServiceBusProvider
     {
         _client ??= new ServiceBusClient(Config.ConnectionString);
 
+        // Group envelopes by destination queue for batched sending
+        var byQueue = new Dictionary<string, List<ServiceBusMessage>>();
+
         foreach (var envelope in batch)
         {
             if (ct.IsCancellationRequested) break;
@@ -30,16 +33,23 @@ public partial class ServiceBusProvider
                 continue;
             }
 
-            var sender = _senders.GetOrAdd(queueName, name => _client.CreateSender(name));
-
             var json = JsonSerializer.Serialize(new { envelope.Payload, envelope.Meta });
-            var message = new ServiceBusMessage(json)
-            {
-                ContentType = "application/json"
-            };
+            var message = new ServiceBusMessage(json) { ContentType = "application/json" };
 
-            await sender.SendMessageAsync(message, ct);
-            await Console.Error.WriteLineAsync($"[AsbProvider] Sent to queue '{queueName}': {json[..Math.Min(json.Length, 120)]}");
+            if (!byQueue.TryGetValue(queueName, out var messages))
+            {
+                messages = [];
+                byQueue[queueName] = messages;
+            }
+            messages.Add(message);
+        }
+
+        // Send each queue's messages as a batch
+        foreach (var (queueName, messages) in byQueue)
+        {
+            var sender = _senders.GetOrAdd(queueName, name => _client.CreateSender(name));
+            await sender.SendMessagesAsync(messages, ct);
+            await Console.Error.WriteLineAsync($"[AsbProvider] Batch sent {messages.Count} messages to queue '{queueName}'");
         }
     }
 }
